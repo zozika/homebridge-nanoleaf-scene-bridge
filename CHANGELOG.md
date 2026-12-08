@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+### Fixed
+- The settings schema (`config.schema.json`) marks required fields with an object-level `required` list, as JSON Schema
+  expects, instead of `"required": true` on the fields. Nothing changes in the settings or the configuration.
+
 ## 1.1.0
 
 ### Changed

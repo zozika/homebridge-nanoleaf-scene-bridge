@@ -12,8 +12,7 @@
       "name": {
         "title": "Name",
         "type": "string",
-        "default": "Nanoleaf Scenes",
-        "required": true
+        "default": "Nanoleaf Scenes"
       },
       "discovery": {
         "title": "Find Nanoleaf devices on the network automatically",
@@ -30,8 +29,7 @@
               "title": "IP address or hostname",
               "type": "string",
               "placeholder": "192.168.1.50",
-              "description": "Use a fixed IP (DHCP reservation) or the device's .local hostname.",
-              "required": true
+              "description": "Use a fixed IP (DHCP reservation) or the device's .local hostname."
             },
             "port": {
               "title": "Port",
@@ -43,7 +41,10 @@
               "type": "string",
               "description": "Leave empty to pair automatically by holding the power button for 5-7 seconds."
             }
-          }
+          },
+          "required": [
+            "host"
+          ]
         },
         "description": "Only needed for devices that automatic discovery cannot find (e.g. on another network without an mDNS reflector)."
       },
@@ -101,7 +102,10 @@
         "minimum": 5,
         "description": "Changes are normally pushed instantly by the device; polling is only a fallback and picks up new scenes."
       }
-    }
+    },
+    "required": [
+      "name"
+    ]
   },
   "layout": [
     "name",
