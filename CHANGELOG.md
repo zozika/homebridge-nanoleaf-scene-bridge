@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade notes
+- Existing configurations keep working as before: every new setting is off, or keeps the previous behavior, until it
+  is set.
+- One change applies to everyone, with no setting to undo it: each request to a device now closes its connection when
+  done, instead of leaving it open for reuse (see *Fixed*).
+- The *Poll interval* field on the settings page is now called *Full check interval*. The `pollInterval` key and its
+  default are unchanged.
+- Going back to an earlier version: it ignores the new settings, so devices are checked every `pollInterval` again.
+
+### Added
+- **State checks** (`statePollInterval`): for devices that don't push changes (string, permanent outdoor and holiday
+  lights), a lighter check of only power and the active scene between full checks, e.g. every 5 s with `pollInterval`
+  at 60 s. Unset, every check is a full check as before. The full check interval is rounded to a multiple of the state
+  check interval. Devices with an open event stream skip it.
+- **Per-device polling**: `devices[].pollInterval` and `devices[].statePollInterval` override the global settings.
+- **Scene list method** (`sceneListMethod`, also per device): how to read the scene list of devices that leave it out of
+  their info (string, permanent outdoor and holiday lights). The default, `auto`, uses `effectsList` as before and
+  switches to `requestAll`, the call the Essentials API docs describe, for a device that rejects it; before, such a
+  device's switches stayed unavailable. `effectsList` keeps the previous behavior exactly; `requestAll` uses only the
+  documented call, which leaves out scenes with newer motions such as Checkerboard or Weave.
+
+### Fixed
+- **The plugin kept the device's connections busy**: after each request the connection stayed open for a few seconds,
+  so with polling every 5 s one of the few connections Essentials devices accept was nearly always taken, and other
+  clients of the device were often reset (`ECONNRESET`). Each request now closes its connection when done.
+- **The other scene switches turned off only after the device answered**, which on polled devices could take a second
+  or two. Turning on a scene switch now turns the others off in HomeKit right away; if the device call fails they show
+  the active scene again.
+- **"Not paired yet" for a device that could not be reached**: with a mistyped address, or a device that was offline,
+  the log asked to enable *Connect to API*, which cannot help. It now says the device cannot be reached and why
+  (e.g. an unknown hostname), repeats that once an hour, and reports *Not paired yet* only once the device answers.
+- A device that was offline at startup checks the tokens saved for other entries again once it answers, instead of
+  asking to be paired again although one of them is its own.
+- The checks of saved tokens are logged at debug level (without the tokens); before, their failures were silent.
+
 ## 1.1.0
 
 ### Changed

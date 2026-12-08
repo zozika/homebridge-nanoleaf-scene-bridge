@@ -13,7 +13,7 @@ import type {
 } from 'homebridge';
 
 import { DEFAULT_PORT } from './client';
-import { DeviceConfig, NanoleafDevice, OffAction, SceneContext } from './device';
+import { DeviceConfig, NanoleafDevice, OffAction, SceneContext, SceneListMethod } from './device';
 import { SCENE_CATALOG_FILE, SceneCatalog } from './sceneCatalog';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 import { TokenStore } from './tokenStore';
@@ -25,7 +25,15 @@ export interface SceneBridgeConfig extends PlatformConfig {
   namePrefix?: string;
   include?: string[];
   exclude?: string[];
+  /** Seconds between full checks (device info and scene list). Devices can override it. */
   pollInterval?: number;
+  /**
+   * Seconds between lighter checks of only power and the active scene, run between full checks.
+   * Unset, every check is a full check every `pollInterval`. Devices can override it.
+   */
+  statePollInterval?: number;
+  /** How to read the scene list of devices whose info leaves it out, default `auto`. Devices can override it. */
+  sceneListMethod?: SceneListMethod;
 }
 
 /** mDNS answers can be lost (especially through a reflector between networks), so ask again a few times. */

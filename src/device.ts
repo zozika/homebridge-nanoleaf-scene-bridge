@@ -9,6 +9,7 @@ import {
   NanoleafHttpError,
   NanoleafInfo,
   requestToken,
+  isNoAnswer,
 } from './client';
 import type { NanoleafSceneBridgePlatform } from './platform';
 import { PLUGIN_NAME } from './settings';
@@ -16,10 +17,22 @@ import { PLUGIN_NAME } from './settings';
 /** What turning off the switch of the active scene does. */
 export type OffAction = 'off' | 'previous' | 'none';
 
+/**
+ * How to read the scene list of devices whose info leaves it out (string, permanent outdoor and holiday lights).
+ * `auto` uses `effectsList` and falls back to `requestAll` if the device rejects it.
+ */
+export type SceneListMethod = 'auto' | 'effectsList' | 'requestAll';
+
 export interface DeviceConfig {
   host: string;
   port?: number;
   token?: string;
+  /** Overrides the global `pollInterval` for this device. */
+  pollInterval?: number;
+  /** Overrides the global `statePollInterval` for this device. */
+  statePollInterval?: number;
+  /** Overrides the global `sceneListMethod` for this device. */
+  sceneListMethod?: SceneListMethod;
 }
 
 /** A device to run: a configured one, or one found by discovery. */
@@ -47,6 +60,7 @@ const DEFAULT_POLL_SECONDS = 15;
 const FAILURE_REMINDER_MS = 60 * 60_000;
 export const DEFAULT_NAME_PREFIX = 'Nanoleaf - ';
 const MIN_POLL_SECONDS = 5;
+const MIN_STATE_POLL_SECONDS = 2;
 
 /**
  * One Nanoleaf device: pairs with it, keeps its power and active scene in sync
@@ -62,17 +76,27 @@ export class NanoleafDevice {
   private isOn = false;
   private currentEffect = '';
   private previousEffect?: string;
+  /** The scene being selected from HomeKit right now; the switches show it until the device has answered. */
+  private pendingEffect?: string;
   private token?: string;
   private configTokenRejected = false;
   private scenesKey = '';
   private streamAbort?: AbortController;
+  /** True while the event stream is open: the device pushes changes, so no state checks are needed. */
+  private streaming = false;
   private wake?: () => void;
 
   /** Scene switch accessories, keyed by effect name. */
   private readonly scenes = new Map<string, PlatformAccessory>();
   private readonly lastSwitchState = new Map<string, boolean>();
   private readonly abort = new AbortController();
-  private readonly pollMs: number;
+  /** Time between checks. */
+  private readonly checkMs: number;
+  /** Every how many checks a full check is due; the others only read power and the active scene. */
+  private readonly checksPerFullCheck: number;
+  private readonly sceneListMethod: SceneListMethod;
+  /** With `auto`: the call that last returned the scene list, tried first next time. */
+  private sceneListCall: 'effectsList' | 'requestAll' = 'effectsList';
   private port: number;
 
   constructor(
@@ -80,7 +104,15 @@ export class NanoleafDevice {
     private readonly config: DeviceOptions,
   ) {
     this.port = config.port ?? DEFAULT_PORT;
-    this.pollMs = Math.max(MIN_POLL_SECONDS, platform.config.pollInterval ?? DEFAULT_POLL_SECONDS) * 1000;
+    // Without `statePollInterval` every check is a full check, as before it existed.
+    const fullSeconds = Math.max(MIN_POLL_SECONDS,
+      seconds(config.pollInterval) ?? seconds(platform.config.pollInterval) ?? DEFAULT_POLL_SECONDS);
+    const stateSeconds = Math.min(fullSeconds, Math.max(MIN_STATE_POLL_SECONDS,
+      seconds(config.statePollInterval) ?? seconds(platform.config.statePollInterval) ?? fullSeconds));
+    this.checkMs = stateSeconds * 1000;
+    this.checksPerFullCheck = Math.max(1, Math.round(fullSeconds / stateSeconds));
+    this.sceneListMethod = validSceneListMethod(config.sceneListMethod) ??
+      validSceneListMethod(platform.config.sceneListMethod) ?? 'auto';
   }
 
   get key(): string {
@@ -124,6 +156,7 @@ export class NanoleafDevice {
   private async run(): Promise<void> {
     let failingSince: number | undefined;
     let lastWarning = 0;
+    let checksUntilFull = 0;
     while (!this.stopped) {
       if (!this.client) {
         this.token ??= await this.obtainToken();
@@ -132,11 +165,19 @@ export class NanoleafDevice {
         }
         this.client = new NanoleafClient(this.host, this.port, this.token);
         this.listen(this.client);
+        checksUntilFull = 0;
       }
 
       try {
         const wasSynced = this.hasSynced;
-        await this.refresh(this.client);
+        // A full check reads the device info and the scene list. In between, a state check reads only
+        // power and the active scene, and is skipped while the event stream pushes changes.
+        if (checksUntilFull <= 0 || !this.reachable) {
+          await this.refresh(this.client);
+          checksUntilFull = this.checksPerFullCheck;
+        } else if (!this.streaming) {
+          await this.refreshState(this.client);
+        }
         if (failingSince !== undefined && wasSynced) {
           this.log('info', 'Reachable again.');
         }
@@ -163,7 +204,8 @@ export class NanoleafDevice {
         failingSince ??= now;
       }
 
-      await this.sleep(this.pollMs);
+      checksUntilFull--;
+      await this.sleep(this.checkMs);
     }
   }
 
@@ -176,21 +218,18 @@ export class NanoleafDevice {
       this.platform.tokens.set(this.key, stored);
       return stored;
     }
-    // A device found again under a new identity or address (e.g. one that is also configured
-    // by hand) already accepts one of the known tokens, so it does not need to pair again.
-    for (const candidate of this.platform.knownTokens()) {
-      try {
-        await new NanoleafClient(this.host, this.port, candidate).getInfo();
-        this.platform.tokens.set(this.key, candidate);
-        return candidate;
-      } catch {
-        // Not this device's token.
-      }
+    const known = await this.tryKnownTokens();
+    if (known.token) {
+      return known.token;
     }
 
-    this.log('warn', `Not paired yet (${this.host}). In the Nanoleaf app open this device's settings and enable ` +
-      '"Connect to API", or hold the power button for 5-7 seconds. Pairing completes automatically.');
+    // Only a device that answers can be paired. Until it does, say that it cannot be reached rather than that it is
+    // not paired, which sends people to the Nanoleaf app for an address problem.
+    let state: 'unknown' | 'unreachable' | 'waiting' = 'unknown';
+    let unreachableSince = 0;
+    let lastWarning = 0;
     let attempts = 0;
+    let checkedKnownTokens = known.complete;
     while (!this.stopped) {
       try {
         const token = await requestToken(this.host, this.port);
@@ -198,14 +237,81 @@ export class NanoleafDevice {
         this.log('info', 'Paired successfully, the auth token is saved.');
         return token;
       } catch (err) {
-        attempts++;
-        // A reminder roughly every minute while waiting for the button press.
-        const level = attempts % 12 === 0 ? 'info' : 'debug';
-        this.log(level, `Waiting for pairing mode (${errorMessage(err)}).`);
+        const now = Date.now();
+        if (err instanceof NanoleafHttpError) {
+          if (state === 'unreachable') {
+            this.log('info', `Reachable again (${this.address}).`);
+          }
+          // Saved tokens could not be checked while the device was away: check them before asking to pair.
+          if (!checkedKnownTokens) {
+            const retry = await this.tryKnownTokens();
+            if (retry.token) {
+              return retry.token;
+            }
+            // If the device stopped answering during the check, check again the next time it answers.
+            checkedKnownTokens = retry.complete;
+          }
+          if (state !== 'waiting') {
+            state = 'waiting';
+            attempts = 0;
+            this.log('warn', `Not paired yet (${this.host}). In the Nanoleaf app open this device's settings and enable ` +
+              '"Connect to API", or hold the power button for 5-7 seconds. Pairing completes automatically.');
+          } else {
+            attempts++;
+            // A reminder roughly every minute while waiting for the button press.
+            const level = attempts % 12 === 0 ? 'info' : 'debug';
+            this.log(level, `Waiting for pairing mode (${errorMessage(err)}).`);
+          }
+        } else if (state !== 'unreachable') {
+          state = 'unreachable';
+          unreachableSince = now;
+          lastWarning = now;
+          this.log('warn', `Cannot reach ${this.address} to pair: ${errorMessage(err)}. Check the address in the ` +
+            'plugin settings and that Homebridge can reach the device; pairing starts once it answers.');
+        } else if (now - lastWarning >= FAILURE_REMINDER_MS) {
+          // Once an hour, so a lasting problem stays visible in the log.
+          lastWarning = now;
+          this.log('warn', `Still cannot reach ${this.address} to pair (since ` +
+            `${new Date(unreachableSince).toLocaleString()}): ${errorMessage(err)}`);
+        } else {
+          this.log('debug', `Cannot reach ${this.address} to pair: ${errorMessage(err)}`);
+        }
       }
       await this.sleep(PAIRING_RETRY_MS);
     }
     return undefined;
+  }
+
+  /**
+   * A device found again under a new identity or address (e.g. one that is also configured by hand) already
+   * accepts one of the known tokens, so it does not need to pair again. `complete` is false when the device stopped
+   * answering (it could not be reached), so the check is worth repeating once it answers.
+   */
+  private async tryKnownTokens(): Promise<{ token?: string; complete: boolean }> {
+    const candidates = this.platform.knownTokens();
+    for (const [index, candidate] of candidates.entries()) {
+      // Never log the tokens themselves.
+      const which = `Saved token ${index + 1} of ${candidates.length}`;
+      try {
+        await new NanoleafClient(this.host, this.port, candidate).getInfo();
+        this.platform.tokens.set(this.key, candidate);
+        this.log('debug', `${which} is accepted by this device.`);
+        return { token: candidate, complete: true };
+      } catch (err) {
+        if (!(err instanceof NanoleafHttpError)) {
+          // The other checks would only wait for the same timeout.
+          this.log('debug', `${which} could not be checked, no answer from ${this.address}: ${errorMessage(err)}`);
+          return { complete: false };
+        }
+        this.log('debug', `${which} is not this device's (${errorMessage(err)}).`);
+      }
+    }
+    return { complete: true };
+  }
+
+  /** Host and port, for messages. */
+  private get address(): string {
+    return `${this.host}:${this.port}`;
   }
 
   private forgetToken(): void {
@@ -228,15 +334,21 @@ export class NanoleafDevice {
       while (!this.stopped && this.client === client) {
         const signal = AbortSignal.any([this.abort.signal, streamAbort.signal, AbortSignal.timeout(EVENT_STREAM_MAX_MS)]);
         try {
-          await client.streamEvents([EVENT_STATE, EVENT_EFFECTS], (id, events) => this.onEvents(id, events), signal);
+          await client.streamEvents([EVENT_STATE, EVENT_EFFECTS], (id, events) => this.onEvents(id, events), signal,
+            () => (this.streaming = true));
         } catch (err) {
           // Some models (e.g. NL73K1) answer 500 or 404: they have no event stream at all.
           if (err instanceof NanoleafHttpError && (err.status === 500 || err.status === 404)) {
-            this.log('info', `This device does not push changes; they are picked up by polling every ${this.pollMs / 1000} s.`);
+            this.log('info', `This device does not push changes; they are picked up by polling every ${this.checkMs / 1000} s.`);
             return;
           }
           if (!this.stopped && !signal.aborted) {
             this.log('debug', `Event stream error: ${errorMessage(err)}`);
+          }
+        } finally {
+          // A stream of a replaced client (new address) must not clear the flag of the current one.
+          if (this.client === client) {
+            this.streaming = false;
           }
         }
         if (!signal.aborted) {
@@ -267,7 +379,7 @@ export class NanoleafDevice {
       return;
     }
     if (!info.effects) {
-      info.effects = { effectsList: await client.getEffectsList(), select: await client.getSelectedEffect() };
+      info.effects = { effectsList: await this.readSceneList(client), select: await client.getSelectedEffect() };
     }
     this.info = info;
     this.isOn = Boolean(info.state?.on?.value);
@@ -283,6 +395,50 @@ export class NanoleafDevice {
         `${this.scenes.size} scenes exposed.`);
       this.platform.onDeviceSynced();
     }
+  }
+
+  /**
+   * For devices whose info leaves out the scene list. With `auto`, a call the device rejects (an error status
+   * or an answer in another format) is followed by the other one, and the one that worked is used from then on.
+   */
+  private async readSceneList(client: NanoleafClient): Promise<string[]> {
+    if (this.sceneListMethod !== 'auto') {
+      return this.callSceneList(client, this.sceneListMethod);
+    }
+    const first = this.sceneListCall;
+    try {
+      return await this.callSceneList(client, first);
+    } catch (err) {
+      // Without an answer the device is unreachable, and the other call would only wait for the same timeout.
+      if (this.stopped || isNoAnswer(err)) {
+        throw err;
+      }
+      const second = first === 'effectsList' ? 'requestAll' : 'effectsList';
+      let list: string[];
+      try {
+        list = await this.callSceneList(client, second);
+      } catch (secondErr) {
+        this.log('debug', `Reading the scene list with ${second} failed too: ${errorMessage(secondErr)}`);
+        throw err;
+      }
+      this.sceneListCall = second;
+      this.log('info', `Reading the scene list with ${second}, as ${first} failed: ${errorMessage(err)}`);
+      return list;
+    }
+  }
+
+  private callSceneList(client: NanoleafClient, call: 'effectsList' | 'requestAll'): Promise<string[]> {
+    return call === 'requestAll' ? client.getEffectsListByRequestAll() : client.getEffectsList();
+  }
+
+  /** Between full checks: reads only power and the active scene. */
+  private async refreshState(client: NanoleafClient): Promise<void> {
+    const on = await client.getPower();
+    const effect = await client.getSelectedEffect();
+    this.isOn = on;
+    this.setCurrentEffect(effect);
+    this.setReachable(true);
+    this.updateSwitches();
   }
 
   private setCurrentEffect(effect: string): void {
@@ -409,11 +565,16 @@ export class NanoleafDevice {
     return this.isOn && this.currentEffect === effect;
   }
 
+  /** What a switch shows: the scene being selected from HomeKit, else the device's active scene. */
+  private isSceneShownActive(effect: string): boolean {
+    return this.pendingEffect !== undefined ? this.pendingEffect === effect : this.isSceneActive(effect);
+  }
+
   private getSceneState(effect: string): boolean {
     if (!this.reachable) {
       throw this.communicationFailure();
     }
-    return this.isSceneActive(effect);
+    return this.isSceneShownActive(effect);
   }
 
   private async setSceneState(effect: string, on: boolean): Promise<void> {
@@ -424,6 +585,10 @@ export class NanoleafDevice {
 
     try {
       if (on) {
+        // Only one scene can be active: turn the other switches off right away instead of after the device
+        // answered (which can take a second or two on polled devices). They go back if the device call fails.
+        this.pendingEffect = effect;
+        this.updateSwitches();
         await client.selectEffect(effect);
         if (!this.isOn) {
           await client.setOn(true);
@@ -438,6 +603,10 @@ export class NanoleafDevice {
       this.log('error', `Could not ${on ? 'activate' : 'deactivate'} scene "${effect}": ${errorMessage(err)}`);
       throw this.communicationFailure();
     } finally {
+      // A later tap on another switch keeps showing its own scene.
+      if (this.pendingEffect === effect) {
+        this.pendingEffect = undefined;
+      }
       // HAP stores the written value after this handler returns, so correct the
       // switches (e.g. with offAction "none") only afterwards.
       setTimeout(() => {
@@ -471,7 +640,7 @@ export class NanoleafDevice {
     }
     const { Service, Characteristic } = this.platform;
     for (const [effect, accessory] of this.scenes) {
-      const active = this.isSceneActive(effect);
+      const active = this.isSceneShownActive(effect);
       if (this.lastSwitchState.get(effect) !== active) {
         this.lastSwitchState.set(effect, active);
         accessory.getService(Service.Switch)?.updateCharacteristic(Characteristic.On, active);
@@ -522,6 +691,15 @@ export function toHomeKitName(name: string): string {
     .replace(/\s+/g, ' ')
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
   return cleaned || 'Nanoleaf Scene';
+}
+
+function validSceneListMethod(value: unknown): SceneListMethod | undefined {
+  return value === 'auto' || value === 'effectsList' || value === 'requestAll' ? value : undefined;
+}
+
+/** A positive number of seconds, or undefined for anything else (an unset or emptied field). */
+function seconds(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 function normalizedSet(values: string[] | undefined): Set<string> {

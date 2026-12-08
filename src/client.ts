@@ -4,6 +4,8 @@
  */
 
 export const DEFAULT_PORT = 16021;
+/** `requestAll` returns every scene's full definition, a few KB that slower models take longer to send. */
+const REQUEST_ALL_TIMEOUT_MS = 15_000;
 
 /** Server-sent event ids of the OpenAPI. */
 export const EVENT_STATE = 1;
@@ -49,6 +51,7 @@ export function apiBaseUrl(host: string, port: number): string {
 export async function requestToken(host: string, port = DEFAULT_PORT, timeoutMs = 5000): Promise<string> {
   const res = await fetch(`${apiBaseUrl(host, port)}/new`, {
     method: 'POST',
+    headers: { Connection: 'close' },
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
@@ -91,6 +94,20 @@ export class NanoleafClient {
     return parseEffectsList(JSON.parse(await this.request('GET', '/effects/effectsList')));
   }
 
+  /**
+   * The scene names from `requestAll`, the way the Essentials API docs list scenes (they don't mention
+   * `effectsList`). Heavier: the answer holds every scene's full definition, not only its name.
+   */
+  async getEffectsListByRequestAll(): Promise<string[]> {
+    const body = { write: { command: 'requestAll' } };
+    return parseRequestAll(JSON.parse(await this.request('PUT', '/effects', body, REQUEST_ALL_TIMEOUT_MS)));
+  }
+
+  /** Power state only, a lighter check than `getInfo`. */
+  async getPower(): Promise<boolean> {
+    return parsePower(JSON.parse(await this.request('GET', '/state/on')));
+  }
+
   async getSelectedEffect(): Promise<string> {
     return parseSelectedEffect(JSON.parse(await this.request('GET', '/effects/select')));
   }
@@ -105,17 +122,20 @@ export class NanoleafClient {
 
   /**
    * Reads the server-sent event stream until it ends or `signal` aborts,
-   * calling `onEvent` for every received message.
+   * calling `onOpen` once it is open and `onEvent` for every received message.
    */
   async streamEvents(
     ids: number[],
     onEvent: (id: number, events: NanoleafEvent[]) => void,
     signal: AbortSignal,
+    onOpen?: () => void,
   ): Promise<void> {
-    const res = await fetch(`${this.url}/events?id=${ids.join(',')}`, { signal });
+    // Closed when it ends: devices without an event stream answer 404 or 500, and that connection is not reused.
+    const res = await fetch(`${this.url}/events?id=${ids.join(',')}`, { signal, headers: { Connection: 'close' } });
     if (!res.ok || !res.body) {
       throw new NanoleafHttpError(`Event stream failed with HTTP ${res.status}`, res.status);
     }
+    onOpen?.();
 
     const decoder = new TextDecoder();
     let buffer = '';
@@ -134,18 +154,26 @@ export class NanoleafClient {
   }
 
   /** Queues the request behind the previous one and resolves with the response body. */
-  private request(method: string, path: string, body?: unknown): Promise<string> {
-    const result = this.queue.then(() => this.send(method, path, body));
+  private request(method: string, path: string, body?: unknown, timeoutMs = this.timeoutMs): Promise<string> {
+    const result = this.queue.then(() => this.send(method, path, body, timeoutMs));
     this.queue = result.catch(() => undefined);
     return result;
   }
 
-  private async send(method: string, path: string, body?: unknown): Promise<string> {
+  /**
+   * Each request closes its connection when done. Kept open, the idle connection takes up one of the
+   * few connections the newer models accept, and the Nanoleaf app or another client is then reset.
+   */
+  private async send(method: string, path: string, body: unknown, timeoutMs: number): Promise<string> {
+    const headers: Record<string, string> = { Connection: 'close' };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
     const res = await fetch(this.url + path, {
       method,
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       throw new NanoleafHttpError(`${method} ${path} failed with HTTP ${res.status}`, res.status);
@@ -165,10 +193,35 @@ export function parseEffectsList(value: unknown): string[] {
   return list.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
 }
 
+/** `requestAll` answers `{"animations": [{"animName": "Forest", …}, …]}`. */
+export function parseRequestAll(value: unknown): string[] {
+  const animations = isRecord(value) ? value.animations : undefined;
+  if (!Array.isArray(animations)) {
+    throw new Error(`Unexpected scene list from the device: ${JSON.stringify(value)?.slice(0, 200)}`);
+  }
+  return animations
+    .map((animation) => (isRecord(animation) ? animation.animName : undefined))
+    .filter((name): name is string => typeof name === 'string' && name.trim() !== '');
+}
+
+/** True for errors where the device gave no answer at all (unreachable, refused, timed out). */
+export function isNoAnswer(err: unknown): boolean {
+  return err instanceof TypeError || (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError'));
+}
+
 /** Firmware 4.x answers a bare name (`"Forest"`), firmware 5.x wraps it (`{"select": "Forest"}`). */
 export function parseSelectedEffect(value: unknown): string {
   const selected = isRecord(value) && 'select' in value ? value.select : value;
   return typeof selected === 'string' ? selected : '';
+}
+
+/** Panels answer `{"value": true}`, Essentials devices (firmware 4.x and 5.x) wrap it: `{"on": {"value": true}}`. */
+export function parsePower(value: unknown): boolean {
+  const inner = isRecord(value) && isRecord(value.on) ? value.on : value;
+  if (!isRecord(inner) || typeof inner.value !== 'boolean') {
+    throw new Error(`Unexpected power state from the device: ${JSON.stringify(value)?.slice(0, 200)}`);
+  }
+  return inner.value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

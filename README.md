@@ -70,14 +70,51 @@ npm install -g homebridge-nanoleaf-scene-bridge
 | Key | Description |
 | --- | --- |
 | `discovery` | Find Nanoleaf devices on the network automatically, default `true` |
-| `devices[].host` | Only for devices discovery cannot find: IP address or `.local` hostname |
+| `devices[].host` | IP address or `.local` hostname. Needed for devices discovery cannot find, and to give a device its own polling or scene list settings |
 | `devices[].port` | API port, default `16021` |
 | `devices[].token` | Optional auth token. Leave empty to pair automatically; the token is saved to `nanoleaf-scene-bridge-tokens.json` in the Homebridge storage folder |
+| `devices[].pollInterval`, `devices[].statePollInterval`, `devices[].sceneListMethod` | Override `pollInterval`, `statePollInterval` and `sceneListMethod` for this device |
 | `offAction` | Turning off the active scene's switch: `off` turns the lights off (default), `previous` switches back to the previous scene, `none` does nothing |
 | `namePrefix` | Text put in front of every scene name, default `"Nanoleaf - "` (e.g. *Nanoleaf - Sky Dive*). Empty for the bare scene names |
 | `include` | Only expose these scenes (case-insensitive). Empty means all. Normally set with the ticks on the settings page |
 | `exclude` | Hide these scenes. Normally set with the ticks on the settings page |
-| `pollInterval` | Fallback polling interval in seconds, default `15`, minimum `5` |
+| `pollInterval` | Seconds between full checks of the device (details, scene list, active scene), default `15`, minimum `5`. See [Polling](#polling) |
+| `statePollInterval` | Seconds between lighter checks of only power and the active scene, run between full checks, minimum `2`. Unset (default), every check is a full check. `pollInterval` is then rounded to a multiple of it |
+| `sceneListMethod` | How to read the scene list of string, permanent outdoor and holiday lights, which leave it out of their device info: `auto` (default) uses `effectsList` and switches to `requestAll` for a device that rejects it; `effectsList` or `requestAll` uses only that call (`requestAll` leaves out scenes with newer motions). See [Scene list](#scene-list) |
+
+### Polling
+
+Panels, Shapes and Blocks push every change through an event stream, so polling is only a fallback for them. String
+lights, permanent outdoor lights and holiday lights don't push anything: a scene changed in the Nanoleaf app or by a
+schedule only shows up in HomeKit at the next check. A full check takes three requests. To pick up changes quickly without that load,
+check the state often and the scene list rarely:
+
+```json
+{
+  "pollInterval": 60,
+  "statePollInterval": 5
+}
+```
+
+This reads power and the active scene every 5 seconds (two short requests) and the full details every 60 seconds.
+A full check takes the place of every nth state check, so its interval is rounded to a whole number of state checks:
+`23` with `2` gives a full check every 24 seconds. Devices that push changes skip the state checks while their event
+stream is open. Each request closes its connection when done, because these devices accept only a few connections at a
+time and an idle one can get other clients, such as the Nanoleaf app, disconnected.
+
+### Scene list
+
+Panels, Shapes and Blocks send their scene list with the device info. String lights, permanent outdoor lights and
+holiday lights leave it out, so the plugin asks for it separately at each full check. `GET /effects/effectsList` is
+short and answered by these devices, but the Essentials API docs don't mention it; the call they describe is
+`PUT /effects` with `{"write": {"command": "requestAll"}}`, which returns every scene's full definition (a few KB). With
+`auto` the plugin uses `effectsList` and, if a device rejects it (an error status or an answer it cannot read), switches
+to `requestAll` for that device and logs it once. A device that doesn't answer at all is reported as unreachable, as
+before.
+
+`requestAll` leaves out scenes that use a motion the device doesn't list, e.g. Checkerboard or Weave on firmware 5.2.59.
+The device still plays them by name, but they won't appear in HomeKit with `requestAll`; `auto` and `effectsList` show
+them.
 
 ## Troubleshooting
 
@@ -85,6 +122,9 @@ npm install -g homebridge-nanoleaf-scene-bridge
   reflects it. Add the device by IP address instead.
 - **Pairing does not complete.** Pairing mode lasts about 30 seconds; the plugin retries every 5 seconds while it waits.
   Make sure Homebridge can reach the device on port 16021 (same network / VLAN routing).
+- **"Cannot reach … to pair".** The device gave no answer at that address, so it cannot be paired yet. Check the IP
+  address or hostname in the plugin settings and that Homebridge can reach the device on port 16021. Pairing starts
+  as soon as the device answers; the log then shows *Not paired yet*.
 - **"The auth token was rejected".** The device was reset or the token was revoked. Pair it again.
 - **Command line helper.** `npx nanoleaf-scene-bridge pair <host>` requests a token,
   `npx nanoleaf-scene-bridge info <host> <token>` lists the scenes the device reports.
