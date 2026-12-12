@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.2
+
+### Changed
+- **Verified by Homebridge** 🎉 The README shows the badge.
+
+### Fixed
+- `pollInterval` has a maximum of 86400 seconds (one day). Node runs a timer longer than about 24.8 days at once, so
+  a very large value made the plugin poll the device continuously; larger values are now capped at one day.
+
 ## 1.1.1
 
 ### Fixed

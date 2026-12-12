@@ -100,6 +100,7 @@
         "type": "integer",
         "default": 15,
         "minimum": 5,
+        "maximum": 86400,
         "description": "Changes are normally pushed instantly by the device; polling is only a fallback and picks up new scenes."
       }
     },

@@ -153,3 +153,13 @@ test('toHomeKitName removes characters HomeKit does not accept', () => {
   assert.equal(toHomeKitName('Party! (Night)'), 'Party! (Night');
   assert.equal(toHomeKitName('🎉🎉'), 'Nanoleaf Scene');
 });
+
+test('pollSeconds keeps the polling interval between 5 seconds and one day', () => {
+  const { pollSeconds } = device;
+  assert.equal(pollSeconds(undefined), 15);
+  assert.equal(pollSeconds('30'), 15);
+  assert.equal(pollSeconds(Number.NaN), 15);
+  assert.equal(pollSeconds(1), 5);
+  assert.equal(pollSeconds(60), 60);
+  assert.equal(pollSeconds(3_000_000), 86_400);
+});

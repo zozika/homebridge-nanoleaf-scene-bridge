@@ -6,6 +6,7 @@ scene is active, so you can build real Home app scenes, automations and Siri com
 
 [![npm](https://img.shields.io/npm/v/homebridge-nanoleaf-scene-bridge)](https://www.npmjs.com/package/homebridge-nanoleaf-scene-bridge)
 [![Build and test](https://github.com/zozika/homebridge-nanoleaf-scene-bridge/actions/workflows/build.yml/badge.svg)](https://github.com/zozika/homebridge-nanoleaf-scene-bridge/actions/workflows/build.yml)
+[![verified-by-homebridge](https://img.shields.io/badge/homebridge-verified-blueviolet?color=%23491F59&style=flat)](https://github.com/homebridge/homebridge/wiki/Verified-Plugins)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-☕-yellow)](https://www.buymeacoffee.com/palmaiz)
 
 > 🇭🇺 Magyar leírás lent: [Magyarul](#magyarul)
@@ -77,7 +78,7 @@ npm install -g homebridge-nanoleaf-scene-bridge
 | `namePrefix` | Text put in front of every scene name, default `"Nanoleaf - "` (e.g. *Nanoleaf - Sky Dive*). Empty for the bare scene names |
 | `include` | Only expose these scenes (case-insensitive). Empty means all. Normally set with the ticks on the settings page |
 | `exclude` | Hide these scenes. Normally set with the ticks on the settings page |
-| `pollInterval` | Fallback polling interval in seconds, default `15`, minimum `5` |
+| `pollInterval` | Fallback polling interval in seconds, default `15`, minimum `5`, maximum `86400` (one day) |
 
 ## Troubleshooting
 

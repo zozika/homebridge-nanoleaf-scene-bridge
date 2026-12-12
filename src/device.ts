@@ -47,6 +47,14 @@ const DEFAULT_POLL_SECONDS = 15;
 const FAILURE_REMINDER_MS = 60 * 60_000;
 export const DEFAULT_NAME_PREFIX = 'Nanoleaf - ';
 const MIN_POLL_SECONDS = 5;
+/** One day. Node fires timers longer than about 24.8 days (2^31 - 1 ms) at once, so the interval is capped. */
+const MAX_POLL_SECONDS = 86_400;
+
+/** The polling interval in seconds: the configured value kept within 5 s and one day, 15 s if it is not a number. */
+export function pollSeconds(value: unknown): number {
+  const seconds = typeof value === 'number' && Number.isFinite(value) ? value : DEFAULT_POLL_SECONDS;
+  return Math.min(MAX_POLL_SECONDS, Math.max(MIN_POLL_SECONDS, seconds));
+}
 
 /**
  * One Nanoleaf device: pairs with it, keeps its power and active scene in sync
@@ -80,7 +88,7 @@ export class NanoleafDevice {
     private readonly config: DeviceOptions,
   ) {
     this.port = config.port ?? DEFAULT_PORT;
-    this.pollMs = Math.max(MIN_POLL_SECONDS, platform.config.pollInterval ?? DEFAULT_POLL_SECONDS) * 1000;
+    this.pollMs = pollSeconds(platform.config.pollInterval) * 1000;
   }
 
   get key(): string {
